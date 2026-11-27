@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from snaith_mux import PIXEL_MASKS, FirmwareError
+from snaith_mux import FirmwareError
 from virtual_snaith_mux import SnaithMux
 
 
@@ -24,8 +24,8 @@ def test_lifecycle_and_timeout():
         assert mux.commanded_selection is None
         mux.connect("unused-host", timeout=1.5)
         assert mux.connected and mux.timeout == 1.5
-        assert mux.welcome_message == "Virtual Snaith mux controller"
-        assert mux.firmware_version.startswith("virtual-")
+        assert mux.welcome_message.endswith("Firmware Version: virtual")
+        assert mux.firmware_version == "Firmware Version: virtual"
         assert mux.detected_muxes == ("A", "C")
         with pytest.raises(RuntimeError, match="Already connected"):
             mux.connect("unused-host")
@@ -44,19 +44,20 @@ def test_lifecycle_and_timeout():
 def test_selection_and_presence_state():
     mux = SnaithMux(slots=("A", "B"))
     mux.connect("virtual")
-    for pixel, mask in PIXEL_MASKS.items():
+    for pixel in range(9):
         mux.select_pixel("B", pixel)
-        assert mux.commanded_selection == ("B", mask)
+        assert mux.commanded_selection == ("B", pixel)
     mux.deselect_slot("A")
     assert mux.commanded_selection == ("A", 0)
     mux.deselect_all()
     assert mux.commanded_selection == (None, 0)
-    assert mux.query("c") == "3"
+    assert mux.query("cb") == "MUX OK"
+    assert mux.query("cc") == "MUX not found"
     assert mux.commanded_selection is None
-    assert mux.query("sA00515") == ""
-    assert mux.commanded_selection == ("A", 515)
+    assert mux.query("sa2") == ""
+    assert mux.commanded_selection == ("A", 2)
     assert mux.firmware_version
-    assert mux.commanded_selection == ("A", 515)
+    assert mux.commanded_selection == ("A", 2)
     mux.disconnect()
     assert mux.commanded_selection is None
 
@@ -65,22 +66,11 @@ def test_absent_slot_failure_clears_session():
     mux = SnaithMux()
     mux.connect("virtual")
     mux.select_pixel("A", 1)
-    with pytest.raises(FirmwareError, match="not installed"):
+    with pytest.raises(FirmwareError, match="^ERROR: Pixel selection error code -7$"):
         mux.select_pixel("B", 1)
     assert not mux.connected
     assert mux.commanded_selection is None and mux.welcome_message is None
     mux.connect("virtual")
-    assert mux.detected_muxes == ("A",)
-
-
-def test_explicit_reset():
-    mux = SnaithMux()
-    mux.connect("virtual")
-    mux.select_pixel("A", 1)
-    mux.reset()
-    assert not mux.connected and mux.commanded_selection is None
-    mux.connect("virtual")
-    assert mux.commanded_selection is None
     assert mux.detected_muxes == ("A",)
 
 
@@ -91,7 +81,6 @@ def test_explicit_reset():
         lambda m: m.select_pixel("A", 1),
         lambda m: m.deselect_slot("A"),
         lambda m: m.deselect_all(),
-        lambda m: m.reset(),
         lambda m: m.timeout,
         lambda m: setattr(m, "timeout", 2),
     ],
@@ -105,7 +94,8 @@ def test_disconnected_operations(action):
     "action",
     [
         lambda m: m.query("v\r\n"),
-        lambda m: m.query("sA65535"),
+        lambda m: m.query("sA1"),
+        lambda m: m.query("sa00259"),
         lambda m: m.query("reset"),
         lambda m: m.select_pixel("a", 1),
         lambda m: m.select_pixel("A", True),
@@ -118,13 +108,14 @@ def test_validation_preserves_selection(action):
     mux.select_pixel("A", 1)
     with pytest.raises(ValueError):
         action(mux)
-    assert mux.connected and mux.commanded_selection == ("A", 259)
+    assert mux.connected and mux.commanded_selection == ("A", 1)
 
 
 @pytest.mark.parametrize(
     "options",
     [
         {"slots": ("a",)},
+        {"slots": ("I",)},
         {"slots": ("AA",)},
         {"slots": ("A", "A")},
         {"slots": ("Å",)},

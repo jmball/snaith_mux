@@ -5,15 +5,18 @@ import math
 import re
 import socket
 import time
-from types import MappingProxyType, TracebackType
+from types import TracebackType
 
 _LOGGER = logging.getLogger(__name__)
 COMMAND_TERMINATOR = b"\r\n"
 PROMPT = b">>> "
+SESSION_END_COMMAND = b"exit"
 DEFAULT_PORT = 23
 DEFAULT_TIMEOUT = 5.0
-
-PIXEL_MASKS = MappingProxyType({0: 0, **{p: (1 << (p + 7)) | 3 for p in range(1, 9)}})
+SLOTS = tuple("ABCDEFGH")
+PIXELS = range(9)
+_MUX_PRESENT = "MUX OK"
+_MUX_ABSENT = "MUX not found"
 
 
 def _validate_timeout(value: float) -> None:
@@ -35,19 +38,14 @@ def _validate_connection(resource_name: str, port: int, timeout: float) -> None:
 
 def _selection_for_command(command: str) -> tuple[str | None, int] | None:
     if not isinstance(command, str) or not re.fullmatch(
-        r"[vc]|s(?:[A-Z][0-9]{1,5})?", command
+        r"v|c[a-h]|s(?:[a-h][0-8])?", command
     ):
         raise ValueError("Unsupported command or invalid command framing")
-    selection = None
+    if command == "s":
+        return (None, 0)
     if command.startswith("s"):
-        if command == "s":
-            selection = (None, 0)
-        else:
-            mask = int(command[2:])
-            if mask not in PIXEL_MASKS.values():
-                raise ValueError("Only established Snaith pixel masks are supported")
-            selection = (command[1], mask)
-    return selection
+        return (command[1].upper(), int(command[2]))
+    return None
 
 
 class ProtocolError(RuntimeError):
@@ -61,11 +59,12 @@ class FirmwareError(ProtocolError):
 class SnaithMux:
     """Control Snaith PCB multiplexor pixel selection.
 
-    Select a reference Snaith pixel within a lettered mux slot, deselect one
-    slot or all muxes, and query controller firmware and mux presence. Pixel
-    numbering and relay masks follow the established Snaith mapping exposed
-    by PIXEL_MASKS; logical DUT names and experiment routing belong to the
-    consuming application.
+    Select a Snaith pixel within a lettered mux slot, deselect one slot or all
+    muxes, and query controller firmware and mux presence. The controller
+    addresses slots A..H (SLOTS) and pixels 1..8, with pixel 0 deselecting a
+    slot (PIXELS). Selection uses the firmware's sXY command, where X is the
+    lowercase substrate letter and Y the pixel number. Logical DUT names and
+    experiment routing belong to the consuming application.
 
     Selection commands require an empty response and the complete controller
     prompt. The commanded_selection property records only the last
@@ -74,9 +73,9 @@ class SnaithMux:
 
     Construction and context entry perform no instrument I/O. Call connect()
     explicitly to open the owned TCP connection. Context exit and disconnect()
-    close the connection without sending deselection or reset commands;
-    deselect_all() and reset() are separate, explicit actions. Communication
-    failures close the connection without retries or automatic resets.
+    end the session with exit and close the connection without deselecting;
+    deselect_all() is a separate, explicit action. Communication failures
+    close the connection without sending exit or retrying.
     Instances are synchronous and are not thread safe.
 
     Parameters
@@ -138,7 +137,7 @@ class SnaithMux:
         Returns
         -------
         tuple[str or None, int] or None
-            Slot and mask; (None, 0) means all-off was acknowledged. None means
+            Slot and pixel; (None, 0) means all-off was acknowledged. None means
             unknown. No claim is made about other slots or physical completion.
         """
         return self._commanded_selection
@@ -184,7 +183,7 @@ class SnaithMux:
         port: int = DEFAULT_PORT,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
-        """Open TCP and require a complete welcome prompt; never reset.
+        """Open TCP and require a complete welcome prompt.
 
         Parameters
         ----------
@@ -210,22 +209,51 @@ class SnaithMux:
             raise
 
     def disconnect(self) -> None:
-        """Close TCP only, idempotently; do not deselect, reset, or send exit.
+        """End the session with exit and close TCP, idempotently.
 
-        Relay behavior on peer disconnection is firmware dependent. Explicitly
-        call deselect_all() first when required. Forget commanded state.
+        The firmware replies with CRLF and closes its side. Failure to send exit
+        or await that close is logged, and the connection is still closed. No
+        deselection is sent; relay behavior on session end is firmware
+        dependent, so call deselect_all() first when required. Forget commanded
+        state.
         """
+        sock = self._forget_session()
+        if sock is None:
+            return
+        try:
+            sock.settimeout(self._timeout)
+            sock.sendall(SESSION_END_COMMAND + COMMAND_TERMINATOR)
+            deadline = time.monotonic() + self._timeout
+            received = bytearray()
+            while len(received) <= self._max_response_bytes:
+                remaining_timeout = deadline - time.monotonic()
+                if remaining_timeout <= 0:
+                    raise TimeoutError("Timed out waiting for session end")
+                sock.settimeout(remaining_timeout)
+                chunk = sock.recv(1)
+                if not chunk:
+                    break
+                received.extend(chunk)
+            if bytes(received) != COMMAND_TERMINATOR:
+                _LOGGER.warning("Unexpected session end response: %r", bytes(received))
+        except OSError:
+            _LOGGER.warning("Session end failed; closing connection", exc_info=True)
+        finally:
+            sock.close()
+
+    def _forget_session(self) -> socket.socket | None:
         sock, self._socket = self._socket, None
         self._commanded_selection = None
         self._welcome_message = None
-        if sock is not None:
-            sock.close()
+        return sock
 
     def _close_after_failure(self) -> None:
-        try:
-            self.disconnect()
-        except Exception:
-            _LOGGER.warning("Failed to close after protocol failure", exc_info=True)
+        sock = self._forget_session()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                _LOGGER.warning("Failed to close after protocol failure", exc_info=True)
 
     def _require_connected(self) -> None:
         if not self.connected:
@@ -271,8 +299,9 @@ class SnaithMux:
         Parameters
         ----------
         command : str
-            v, c, s, or s followed by A..Z and an established Snaith pixel mask.
-            No terminator. Arbitrary relay masks are deliberately unsupported.
+            v; c followed by a lowercase slot letter a..h, for example ca; s;
+            or s followed by a lowercase slot letter a..h and a pixel number
+            0..8, for example sa1. No terminator.
 
         Returns
         -------
@@ -282,7 +311,7 @@ class SnaithMux:
         """
         selection = _selection_for_command(command)
         sock = self._require_socket()
-        if command == "c":
+        if command.startswith("c"):
             self._commanded_selection = None
         try:
             sock.settimeout(self._timeout)
@@ -306,58 +335,53 @@ class SnaithMux:
 
     @property
     def detected_muxes(self) -> tuple[str, ...]:
-        """Query c and decode its presence bitfield, bit zero meaning slot A.
+        """Check each slot A..H with cX and return those reporting MUX OK.
 
-        This may probe/reinitialize mux hardware in firmware; it is not relay
-        readback. Commanded selection is therefore forgotten before querying.
+        This is a presence check, not relay readback. Its effect on relays is
+        not established, so commanded selection is forgotten.
+
+        Returns
+        -------
+        tuple[str, ...]
+            Uppercase letters of installed slots, in order.
         """
-        response = self.query("c")
-        if not re.fullmatch(r"[0-9]+", response) or int(response) >= 1 << 26:
-            self._close_after_failure()
-            raise ProtocolError(f"Invalid mux presence bitfield: {response!r}")
-        presence_mask = int(response)
-        return tuple(chr(65 + bit) for bit in range(26) if presence_mask & (1 << bit))
+        installed = []
+        for slot in SLOTS:
+            response = self.query(f"c{slot.lower()}")
+            if response == _MUX_PRESENT:
+                installed.append(slot)
+            elif response != _MUX_ABSENT:
+                self._close_after_failure()
+                raise ProtocolError(f"Invalid mux presence response: {response!r}")
+        return tuple(installed)
 
     def select_pixel(self, slot: str, pixel: int) -> None:
-        """Command a Snaith pixel; zero deselects the addressed slot.
+        """Command a Snaith pixel with sXY; zero deselects the addressed slot.
 
         Parameters
         ----------
         slot : str
-            Single uppercase ASCII letter A..Z; installed range is not verified.
+            Uppercase slot letter A..H, sent to the firmware in lowercase. The
+            controller rejects slots without an installed mux (FirmwareError).
         pixel : int
-            Reference numbering 1..8, or 0 for off. Booleans are rejected.
+            Pixel number 1..8, or 0 for off. Booleans are rejected.
         """
-        if not isinstance(slot, str) or not re.fullmatch("[A-Z]", slot):
-            raise ValueError("slot must be one uppercase ASCII letter A..Z")
-        if type(pixel) is not int or pixel not in PIXEL_MASKS:
+        if not isinstance(slot, str) or slot not in SLOTS:
+            raise ValueError("slot must be one uppercase letter A..H")
+        if type(pixel) is not int or pixel not in PIXELS:
             raise ValueError("pixel must be an integer in 0..8")
-        mask = PIXEL_MASKS[pixel]
-        self.query(f"s{slot}{mask:05d}" if mask else f"s{slot}0")
+        self.query(f"s{slot.lower()}{pixel}")
 
     def deselect_slot(self, slot: str) -> None:
-        """Command zero mask for one slot.
+        """Command pixel 0 for one slot (sX0).
 
         Parameters
         ----------
         slot : str
-            Single uppercase ASCII letter A..Z.
+            Uppercase slot letter A..H.
         """
         self.select_pixel(slot, 0)
 
     def deselect_all(self) -> None:
         """Send s and require an empty response plus the full prompt."""
         self.query("s")
-
-    def reset(self) -> None:
-        """Send explicit controller reset and close TCP, without awaiting a prompt.
-
-        Successful return means bytes were sent, not that reset completed.
-        Reconnect explicitly. Relay state after reset is unknown.
-        """
-        sock = self._require_socket()
-        try:
-            sock.settimeout(self._timeout)
-            sock.sendall(b"reset" + COMMAND_TERMINATOR)
-        finally:
-            self.disconnect()

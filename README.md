@@ -17,7 +17,7 @@ No additional runtime dependencies are needed.
 ## Connect and select a pixel
 
 This example operates real hardware. Replace the host with your controller's
-hostname or IP address. It explicitly resets the controller after deselection.
+hostname or IP address.
 
 ```python
 from snaith_mux import SnaithMux
@@ -28,24 +28,25 @@ with SnaithMux() as mux:
 
     try:
         mux.select_pixel("A", 2)
-        print(mux.commanded_selection)  # ('A', 515)
+        print(mux.commanded_selection)  # ('A', 2)
         # Use the selected measurement path here.
         mux.deselect_slot("A")
     finally:
         if mux.connected:
             mux.deselect_all()
-    mux.reset()  # Explicit controller reset; also closes the connection.
-# The connection is closed on leaving the context.
+# The session is ended with exit and the connection closed on leaving the context.
 ```
 
 Construction and context entry do not connect. Call `connect()` explicitly.
-The driver owns the connection; context exit calls `disconnect()`, which is
-also safe to call repeatedly. Disconnect before connecting again.
+The driver owns the connection; context exit calls `disconnect()`, which sends
+the firmware's `exit` command, waits for the controller to close its side, and
+closes the socket. It is safe to call repeatedly. Disconnect before connecting
+again.
 
-**Closing the connection does not send deselection or reset commands.** Call
+**Disconnecting does not deselect relays.** Call
 `deselect_slot()` or `deselect_all()` explicitly when needed. If communication
-fails, the connection is closed and relay state is unknown; the driver cannot
-confirm deselection through that failed connection.
+fails, the connection is closed without sending `exit` and relay state is
+unknown; the driver cannot confirm deselection through that failed connection.
 
 A runnable example is also provided:
 
@@ -53,42 +54,34 @@ A runnable example is also provided:
 uv run python examples/select_pixel.py YOUR-CONTROLLER-HOST --slot A --pixel 2
 ```
 
-It selects the pixel, deselects the slot and all muxes, then explicitly resets
-the controller and disconnects. Reset is performed only after those operations
-succeed. Use `--help` to see its connection options without contacting hardware.
+It selects the pixel, deselects the slot and all muxes, then disconnects. Use
+`--help` to see its connection options without contacting hardware.
 
 ## Selection and controller information
 
 | Operation | Behavior |
 | --- | --- |
 | `select_pixel(slot, pixel)` | Select pixel 1–8 in the addressed slot; pixel 0 deselects that slot. |
-| `deselect_slot(slot)` | Send a zero relay mask to the addressed slot. |
+| `deselect_slot(slot)` | Select pixel 0 in the addressed slot. |
 | `deselect_all()` | Command all muxes off. |
-| `commanded_selection` | Last acknowledged selection as `(slot, relay_mask)`, `(None, 0)` for all-off, or `None` for unknown. |
+| `commanded_selection` | Last acknowledged selection as `(slot, pixel)`, `(None, 0)` for all-off, or `None` for unknown. |
 | `firmware_version` | Query the firmware version text. |
-| `detected_muxes` | Query installed slots, returned as a tuple of letters. May reinitialize mux electronics and clears commanded selection. |
+| `detected_muxes` | Check each slot A–H with `cX` and return installed slots as a tuple of letters. Clears commanded selection. |
 | `welcome_message` | Welcome text from the active connection, or `None` while disconnected. |
 | `connected` | Whether a local session is open; does not probe controller liveness. |
-| `reset()` | Send an explicit controller reset and disconnect. Reconnect explicitly afterward. |
 
-Slots must be single uppercase letters A–Z; the installed range depends on the
-controller. Logical device names and routing belong in your application.
-Pixel mappings are available without connecting:
-
-```python
-from snaith_mux import PIXEL_MASKS
-
-print(PIXEL_MASKS[2])  # 515
-```
+The controller addresses slots A–H (`SLOTS`) and pixels 1–8, with pixel 0
+deselecting a slot (`PIXELS`). Slots are given as uppercase letters; which are
+installed depends on the hardware. Selecting a slot with no mux installed raises
+`FirmwareError`. The driver sends the firmware's `sXY` command with the slot in
+lowercase and the pixel number, so `select_pixel("A", 1)` sends `sa1`.
+Logical device names and routing belong in your application.
 
 `commanded_selection` records a command acknowledgement, not physical relay
 readback or confirmation that switching has settled. It does not describe
-other slots. It is cleared by disconnect, reset, presence queries, and
-communication failures. Cross-slot effects, physical pixel labels, and settling
+other slots. It is cleared by disconnect, presence queries, and communication
+failures. Cross-slot effects, physical pixel labels, and settling
 times need verification for your hardware.
-
-Reset is never automatic. Successful return from `reset()` means the reset
-command was sent, not that reset has completed or the relays are off.
 
 ## Timeouts and errors
 
@@ -104,16 +97,20 @@ prompt. The minimum is four bytes.
 Hardware operations require a connection. Invalid arguments raise `ValueError`
 before transmission. Controller errors raise `FirmwareError`; incomplete or
 invalid responses raise `ProtocolError`. Both are available from `snaith_mux`
-and derive from `RuntimeError`. Socket errors and `TimeoutError` propagate.
-Command communication failures close the connection and clear commanded state.
+and derive from `RuntimeError`. The firmware reports unrecognized commands as
+`ERROR: Got bad a command byte array: ...`, and that text is preserved in
+`FirmwareError`; rejected selections report `ERROR: Pixel selection error
+code N`. Socket errors and `TimeoutError` propagate.
+Controller errors and communication failures close the connection and clear commanded state.
 Commands are never retried automatically because a command may have taken
 effect even when its acknowledgement was lost.
 
 The driver uses plain ASCII TCP, CRLF command termination, and the complete
 `>>> ` response prompt. Telnet negotiation is not supported. Selection commands
 require an empty response before the prompt. For low-level access,
-`query(command)` accepts `v`, `c`, `s`, and slot-selection commands using the
-supported pixel masks; arbitrary relay masks are not supported. Instances are
+`query(command)` accepts `v`, presence checks such as `ca`, `s`, and
+selection commands such as `sa1` (lowercase slot a–h, pixel 0–8). The controller's ADC, photodiode, board-type, and
+streaming commands are intentionally not supported. Instances are
 synchronous and are not thread safe.
 
 ## Virtual driver
@@ -126,13 +123,14 @@ from virtual_snaith_mux import SnaithMux
 with SnaithMux(slots=("A", "B")) as mux:
     mux.connect("virtual", timeout=5.0)
     mux.select_pixel("B", 2)
-    print(mux.commanded_selection)  # ('B', 515)
+    print(mux.commanded_selection)  # ('B', 2)
     mux.deselect_all()
 ```
 
 The virtual driver reports configured slots (default A) and virtual firmware
-text. Operations complete immediately. Selecting an absent slot raises
-`FirmwareError` and disconnects. Installed slots persist across reconnects;
+text, using the controller's response formats. Operations complete immediately.
+Selecting an absent slot raises `FirmwareError` with the controller's error
+text and disconnects. Installed slots persist across reconnects;
 commanded selection follows the real driver's lifecycle. Timeout and
 response-size settings are validated but do not simulate delays or buffering.
 The virtual driver does not model electrical behavior or establish hardware
@@ -149,4 +147,14 @@ uv run pytest
 uv build
 ```
 
-Automated tests run without live hardware.
+By default, tests run without live hardware: protocol tests use fake sockets,
+and the shared contract tests in `tests/test_contract.py` run against the
+virtual driver. `tests/test_parity.py` checks that both drivers expose the same
+public API. To run the contract tests against a real controller:
+
+```sh
+uv run pytest tests/test_contract.py --mux-host YOUR-CONTROLLER-HOST
+```
+
+This switches relays on the first installed slot and deselects all muxes after
+each test. `--mux-port` and `--mux-timeout` are also available.
